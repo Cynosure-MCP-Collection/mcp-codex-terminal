@@ -1,11 +1,15 @@
 # @cynosure-mcp/codex-terminal
 
-MCP server for starting and controlling OpenAI Codex CLI coding sessions from another agent.
+MCP server that lets another agent delegate coding work to OpenAI Codex.
 
-It exposes both documented Codex CLI workflows:
+It drives the Codex **app-server**, the JSON-RPC protocol behind Codex's own IDE integrations. Your agent gets structured results (the final answer, changed files, commands with exit codes, the diff and token usage) instead of terminal output. Codex's approval requests and questions arrive as data your agent can answer.
 
-- Interactive terminal mode with `codex`, backed by a PTY so the agent can read output and send follow-up input.
-- Non-interactive automation mode with `codex exec`, useful for one-shot coding tasks and summaries.
+## Requirements
+
+- The [Codex CLI](https://github.com/openai/codex), signed in (`codex login`). Tested with 0.166.
+- Node.js 18 or later.
+
+Set `CODEX_CLI_PATH` if `codex` is not on your `PATH`.
 
 ## Installation
 
@@ -13,60 +17,87 @@ It exposes both documented Codex CLI workflows:
 npx @cynosure-mcp/codex-terminal
 ```
 
-Or install globally:
-
-```bash
-npm install -g @cynosure-mcp/codex-terminal
-codex-terminal
-```
-
-## Tools
-
-| Tool | Description |
-| ---- | ----------- |
-| `check_codex_cli` | Check whether the Codex CLI is available and report its version |
-| `codex_exec` | Run `codex exec` non-interactively and return stdout/stderr |
-| `start_codex_job` | Start `codex exec --json` in the background and return a job ID |
-| `resume_codex_job` | Resume a persisted Codex thread as another background job |
-| `read_codex_job` | Poll a background job, optionally from a previous output offset |
-| `stop_codex_job` | Gracefully stop a background job, escalating after five seconds |
-| `list_codex_jobs` | List background jobs retained by this MCP process |
-| `start_codex_session` | Start an interactive `codex` terminal session in a PTY |
-| `read_codex_session` | Read buffered output from an interactive session |
-| `send_codex_input` | Send text or control keys to an interactive session |
-| `stop_codex_session` | Stop one interactive session |
-| `list_codex_sessions` | List currently running interactive sessions |
-
-## Recommended agent workflow
-
-Use `start_codex_job` for coding tasks that may take more than a single MCP request timeout. It returns immediately with `jobId`, `running`, and `nextOffset`. Poll with `read_codex_job`, passing the last `nextOffset` as `since_offset` so only new JSONL events are returned. Continue until `running` is false, then inspect `exitCode` and the final events. Save the returned `threadId`; `resume_codex_job` can send follow-up work to that Codex thread, including after the MCP process restarts.
-
-Jobs default to a two-hour hard timeout and may be configured up to 24 hours. On timeout or an explicit stop, the server sends SIGTERM and escalates to SIGKILL after five seconds. Finished jobs remain readable for 24 hours. In-memory job metadata and interactive PTYs end with the MCP server process; persisted Codex threads can still be continued afterward with `resume_codex_job` when the caller retained the `threadId`.
-
-Use `codex_exec` only for short one-shot tasks where blocking the MCP call is acceptable. Use an interactive session when Codex needs follow-up prompts or TUI commands.
-
-## Notes
-
-The interactive session uses `--no-alt-screen` by default so terminal output is easier for MCP clients to capture. Use `send_codex_input` with `submit=true` to send a prompt to the Codex composer, or send control keys such as Ctrl+C. The default short delay between writing text and Enter avoids a Codex TUI paste/submit race.
-
-Interactive reads return `output_mode: "clean"` by default. This strips ANSI/control sequences, collapses adjacent duplicate lines, and limits cleaned output by both `max_lines` and `max_chars` so calling LLMs get the readable tail of the session instead of raw terminal redraw noise. Pass `output_mode: "raw"` to `start_codex_session`, `read_codex_session`, or `send_codex_input` when you need exact PTY bytes for debugging.
-
-Both session reads and sends return `nextOffset`. Pass it back as `since_offset` on the next call to avoid repeating previously observed output. If the bounded 250,000-character buffer rolled over before a read, `droppedChars` reports the amount no longer available.
-
-Codex authentication is handled by your existing Codex CLI install. Run `codex login` outside this MCP if the CLI is not authenticated.
-
-## MCP Config
-
 ```json
 {
   "mcpServers": {
-    "codex-terminal": {
+    "codex": {
       "command": "npx",
       "args": ["@cynosure-mcp/codex-terminal"]
     }
   }
 }
 ```
+
+## Tools
+
+| Tool | What it does |
+| ---- | ------------ |
+| `codex_check` | Checks that the CLI is installed, the app-server starts and you are signed in |
+| `codex_start` | Gives Codex a task in a new thread and waits for the result |
+| `codex_wait` | Reports on a thread, waiting for the running turn to finish or need input |
+| `codex_respond` | Answers a pending approval, permission request or question |
+| `codex_send` | Sends a follow-up to a thread (resuming saved threads), or steers a running turn |
+| `codex_interrupt` | Stops a running turn |
+| `codex_review` | Has Codex review uncommitted changes, a branch or a commit, read-only |
+| `codex_list_threads` | Lists active threads and recent saved threads |
+
+## How a task runs
+
+1. `codex_start` creates a thread and sends the prompt as its first turn. It waits up to `wait_ms` (default 30 s, max 10 min) and returns a report. Keep the `threadId`.
+2. While `status` is `running`, call `codex_wait` and pass the previous `nextCursor` as `since` to get only new progress.
+3. If `status` is `needs_response`, Codex is blocked. Each entry in `pendingRequests` says what it wants and which `decisions` are allowed. Answer it with `codex_respond`.
+4. When `status` is `completed`, read `turn.finalMessage`, `turn.filesChanged` and `turn.commands`. Failed commands include their output. Pass `include_diff: true` for the full diff.
+5. Send corrections or the next step with `codex_send` on the same thread. Threads are saved on disk, so a thread can be continued after the server restarts.
+
+A report looks like this:
+
+```json
+{
+  "threadId": "01a2614c-…",
+  "status": "completed",
+  "pendingRequests": [],
+  "turn": {
+    "status": "completed",
+    "finalMessage": "Fixed the off-by-one in pagination and added a regression test.",
+    "filesChanged": [{ "path": "src/page.ts", "kind": "update" }],
+    "commands": [{ "command": "npm test", "status": "completed", "exitCode": 0 }]
+  },
+  "progress": ["turn started", "running: npm test", "command completed (exit 0): npm test", "turn completed"],
+  "nextCursor": 9,
+  "tokenUsage": { "totalTokens": 51173, "lastTurnTokens": 17112, "modelContextWindow": 475000 }
+}
+```
+
+Waiting ends early as soon as Codex needs a response. Clients that send a progress token receive progress notifications while a call waits.
+
+## Safety defaults
+
+- `sandbox: workspace-write`: Codex may edit files under `cwd`, without network access unless you pass `network_access: true`.
+- `approval_policy: on-request`: Codex asks before acting outside the sandbox. Use `untrusted` to approve most commands yourself, or `never` for unattended runs.
+- `codex_review` always runs read-only and never asks.
+- `danger-full-access` with `approval_policy: never` removes every safeguard. Use it only in an isolated environment.
+
+## Other options
+
+- `output_schema`: a JSON Schema for the final answer; the parsed result is returned as `turn.structuredOutput`.
+- `images`: local image paths to attach to a prompt.
+- `model`, `effort`, `developer_instructions`, and `config` (Codex config overrides).
+
+## Upgrading from 1.x
+
+Version 2 replaces the `codex exec` jobs and PTY terminal sessions with the app-server:
+
+| 1.x | 2.x |
+| --- | --- |
+| `start_codex_job`, `codex_exec` | `codex_start` |
+| `read_codex_job` | `codex_wait` |
+| `resume_codex_job` | `codex_send` |
+| `stop_codex_job` | `codex_interrupt` |
+| `start_codex_session`, `send_codex_input`, `read_codex_session` | `codex_start`, `codex_send`, `codex_respond` |
+| `list_codex_jobs`, `list_codex_sessions` | `codex_list_threads` |
+| `check_codex_cli` | `codex_check` |
+
+Thread IDs from 1.x jobs can still be continued with `codex_send`. The `node-pty` native dependency is gone.
 
 ## License
 
