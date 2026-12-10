@@ -6,120 +6,120 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 const root = path.resolve(import.meta.dirname, '..');
-const fakeCodex = path.join(root, 'test/fixtures/fake-codex.sh');
+const fakeCodex = path.join(root, 'test/fixtures/fake-codex.mjs');
 
-async function connect() {
-  await chmod(fakeCodex, 0o755);
-  const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: [path.join(root, 'dist/index.js')],
-    stderr: 'pipe',
-  });
-  const client = new Client({ name: 'integration-test', version: '1.0.0' });
-  await client.connect(transport);
-  return { client, transport };
+async function connect(t) {
+    await chmod(fakeCodex, 0o755);
+    const transport = new StdioClientTransport({
+        command: process.execPath,
+        args: [path.join(root, 'dist/index.js')],
+        env: { ...process.env, CODEX_CLI_PATH: fakeCodex },
+        stderr: 'pipe',
+    });
+    const client = new Client({ name: 'integration-test', version: '1.0.0' });
+    await client.connect(transport);
+    t.after(() => client.close());
+    return client;
 }
 
-function parsed(result) {
-  assert.notEqual(result.isError, true);
-  assert.equal(result.content[0].type, 'text');
-  return JSON.parse(result.content[0].text);
+async function call(client, name, args = {}) {
+    const result = await client.callTool({ name, arguments: args });
+    assert.notEqual(result.isError, true, result.content?.[0]?.text);
+    return JSON.parse(result.content[0].text);
 }
 
-test('advertises the agent-oriented tool set and checks the CLI', async t => {
-  const { client } = await connect();
-  t.after(() => client.close());
-  const listed = await client.listTools();
-  const names = listed.tools.map(tool => tool.name);
-  for (const name of ['start_codex_job', 'resume_codex_job', 'read_codex_job', 'stop_codex_job', 'start_codex_session']) {
-    assert.ok(names.includes(name), name);
-  }
-  const check = parsed(await client.callTool({ name: 'check_codex_cli', arguments: { codex_command: fakeCodex } }));
-  assert.equal(check.available, true);
+test('lists the tool set and checks the CLI', async t => {
+    const client = await connect(t);
+    const names = (await client.listTools()).tools.map(tool => tool.name).sort();
+    assert.deepEqual(names, ['codex_check', 'codex_interrupt', 'codex_list_threads', 'codex_respond', 'codex_review', 'codex_send', 'codex_start', 'codex_wait']);
+    const check = await call(client, 'codex_check');
+    assert.equal(check.installed, true);
+    assert.equal(check.appServer, 'fake/0.0.0');
+    assert.equal(check.signedIn, true);
 });
 
-test('runs and incrementally polls an asynchronous job', async t => {
-  const { client } = await connect();
-  t.after(() => client.close());
-  const started = parsed(await client.callTool({
-    name: 'start_codex_job',
-    arguments: { prompt: 'test', codex_command: fakeCodex, initial_read_ms: 0 },
-  }));
-  assert.equal(started.running, true);
-  await new Promise(resolve => setTimeout(resolve, 300));
-  const finished = parsed(await client.callTool({
-    name: 'read_codex_job',
-    arguments: { job_id: started.jobId, since_offset: started.nextOffset },
-  }));
-  assert.equal(finished.running, false);
-  assert.equal(finished.threadId, 'test-thread');
-  assert.match(finished.output, /item.completed/);
-  const empty = parsed(await client.callTool({
-    name: 'read_codex_job',
-    arguments: { job_id: started.jobId, since_offset: finished.nextOffset },
-  }));
-  assert.equal(empty.output, '');
+test('runs a task, reports a compact result, and continues the thread', async t => {
+    const client = await connect(t);
+    const started = await call(client, 'codex_start', { prompt: 'fix the bug', cwd: root, include_diff: true });
+    assert.equal(started.status, 'completed');
+    assert.equal(started.turn.finalMessage, 'done: fix the bug');
+    assert.deepEqual(started.turn.filesChanged, [{ path: 'src/a.ts', kind: 'update' }]);
+    assert.deepEqual(started.turn.commands, [{ command: 'npm test', status: 'failed', exitCode: 1, output: '1 test failed' }]);
+    assert.match(started.turn.diff, /\+new/);
+    assert.equal(started.tokenUsage.totalTokens, 1234);
+    assert.ok(started.progress.includes('codex: Looking at the project.'));
 
-  const resumed = parsed(await client.callTool({
-    name: 'resume_codex_job',
-    arguments: { thread_id: finished.threadId, prompt: 'follow up', codex_command: fakeCodex, initial_read_ms: 0 },
-  }));
-  assert.equal(resumed.threadId, 'test-thread');
+    const unchanged = await call(client, 'codex_wait', { thread_id: started.threadId, since: started.nextCursor, wait_ms: 0 });
+    assert.deepEqual(unchanged.progress, []);
+
+    const followUp = await call(client, 'codex_send', { thread_id: started.threadId, prompt: 'now add tests' });
+    assert.equal(followUp.status, 'completed');
+    assert.equal(followUp.turn.finalMessage, 'done: now add tests');
+    assert.equal(followUp.turn.diff, undefined);
+    assert.equal(followUp.progress.filter(line => line === 'turn started').length, 1, 'progress covers only the latest turn');
 });
 
-test('submits interactive input and supports incremental reads', async t => {
-  const { client } = await connect();
-  t.after(() => client.close());
-  const started = parsed(await client.callTool({
-    name: 'start_codex_session',
-    arguments: { codex_command: fakeCodex, initial_read_ms: 100 },
-  }));
-  const sent = parsed(await client.callTool({
-    name: 'send_codex_input',
-    arguments: {
-      session_id: started.sessionId,
-      text: 'hello',
-      read_after_ms: 150,
-      since_offset: started.nextOffset,
-    },
-  }));
-  assert.match(sent.output, /received:hello/);
-  const read = parsed(await client.callTool({
-    name: 'read_codex_session',
-    arguments: { session_id: started.sessionId, since_offset: sent.nextOffset },
-  }));
-  assert.equal(read.output, '');
-  await client.callTool({ name: 'stop_codex_session', arguments: { session_id: started.sessionId, force: true } });
+test('surfaces an approval request and continues after the answer', async t => {
+    const client = await connect(t);
+    const blocked = await call(client, 'codex_start', { prompt: 'needs approval', cwd: root });
+    assert.equal(blocked.status, 'needs_response');
+    const [request] = blocked.pendingRequests;
+    assert.equal(request.kind, 'command');
+    assert.equal(request.command, 'rm -rf build');
+    assert.deepEqual(request.decisions, ['accept', 'decline', 'cancel']);
+
+    const refused = await client.callTool({ name: 'codex_respond', arguments: { thread_id: blocked.threadId, request_id: request.requestId, decision: 'accept_for_session' } });
+    assert.equal(refused.isError, true);
+    assert.match(refused.content[0].text, /not offered/);
+
+    const done = await call(client, 'codex_respond', { thread_id: blocked.threadId, request_id: request.requestId, decision: 'accept' });
+    assert.equal(done.status, 'completed');
+    assert.equal(done.turn.finalMessage, 'approved and ran');
+    assert.deepEqual(done.pendingRequests, []);
 });
 
-test('sends a control key alone without pressing Enter first', async t => {
-  const { client } = await connect();
-  t.after(() => client.close());
-  const started = parsed(await client.callTool({
-    name: 'start_codex_session',
-    arguments: { codex_command: fakeCodex, initial_read_ms: 100 },
-  }));
-  const sent = parsed(await client.callTool({
-    name: 'send_codex_input',
-    arguments: { session_id: started.sessionId, control: 'tab', read_after_ms: 150, since_offset: started.nextOffset },
-  }));
-  assert.doesNotMatch(sent.output, /received:/);
-  await client.callTool({ name: 'stop_codex_session', arguments: { session_id: started.sessionId, force: true } });
+test('steers and interrupts a running turn', async t => {
+    const client = await connect(t);
+    const running = await call(client, 'codex_start', { prompt: 'slow task', cwd: root, wait_ms: 100 });
+    assert.equal(running.status, 'running');
+    assert.equal(running.turn.finalMessage, undefined, 'commentary is not reported as the answer mid-turn');
+
+    const busy = await client.callTool({ name: 'codex_send', arguments: { thread_id: running.threadId, prompt: 'more' } });
+    assert.equal(busy.isError, true);
+
+    const steered = await call(client, 'codex_send', { thread_id: running.threadId, prompt: 'focus on tests', steer: true, wait_ms: 100 });
+    assert.equal(steered.steered, true);
+    assert.ok(steered.progress.includes('codex: steered: focus on tests'));
+
+    const stopped = await call(client, 'codex_interrupt', { thread_id: running.threadId });
+    assert.equal(stopped.status, 'interrupted');
 });
 
-test('times out a background job and reports that state', async t => {
-  const { client } = await connect();
-  t.after(() => client.close());
-  const started = parsed(await client.callTool({
-    name: 'start_codex_job',
-    arguments: { prompt: 'timeout-test', codex_command: fakeCodex, timeout_ms: 1000, initial_read_ms: 0 },
-  }));
-  await new Promise(resolve => setTimeout(resolve, 1200));
-  const timedOut = parsed(await client.callTool({
-    name: 'read_codex_job',
-    arguments: { job_id: started.jobId },
-  }));
-  assert.equal(timedOut.running, false);
-  assert.equal(timedOut.timedOut, true);
-  assert.notEqual(timedOut.exitSignal, undefined);
+test('returns structured output and reviews', async t => {
+    const client = await connect(t);
+    const structured = await call(client, 'codex_start', {
+        prompt: 'report',
+        cwd: root,
+        output_schema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+    });
+    assert.deepEqual(structured.turn.structuredOutput, { ok: true });
+
+    const review = await call(client, 'codex_review', { target: 'uncommitted', cwd: root });
+    assert.equal(review.turn.kind, 'review');
+    assert.equal(review.turn.finalMessage, 'LGTM: no issues found');
+});
+
+test('reports a crashed app-server and recovers by resuming the thread', async t => {
+    const client = await connect(t);
+    const crashed = await call(client, 'codex_start', { prompt: 'crash now', cwd: root });
+    assert.equal(crashed.status, 'failed');
+    assert.match(crashed.turn.error, /app-server exited/);
+
+    const resumed = await call(client, 'codex_send', { thread_id: crashed.threadId, prompt: 'try again' });
+    assert.equal(resumed.status, 'completed');
+    assert.equal(resumed.turn.finalMessage, 'done: try again');
+
+    const listed = await call(client, 'codex_list_threads', { include_saved: true });
+    assert.equal(listed.active[0].threadId, crashed.threadId);
+    assert.equal(listed.saved[0].threadId, 'thread-saved');
 });
