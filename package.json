@@ -1,7 +1,7 @@
 {
     "name": "@cynosure-mcp/codex-terminal",
     "mcpName": "io.github.andreasjhagen/codex-terminal",
-    "version": "2.0.0",
+    "version": "1.2.0",
     "description": "MCP server for delegating coding work to OpenAI Codex through the Codex app-server",
     "type": "module",
     "main": "dist/index.js",
